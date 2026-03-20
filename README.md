@@ -1,15 +1,15 @@
-# pi-pringles-dod-capsules
+# Unpop your context - a Pringles x DoD collaboration
 
-Agent-controlled context window management for [pi-coding-agent](https://github.com/badlogic/pi-mono) — a Pringles x DoD collaboration.
+Agent-controlled context window management for [pi-coding-agent](https://github.com/badlogic/pi-mono).
 
 ## What it does
 
 Gives the agent four tools to manage its own context window:
 
-- **collapse_context** — collapse a range of messages into a short summary ("capsule")
-- **expand_context** — restore a capsule's original messages back into context
-- **query_capsule** — peek at a capsule's original content without expanding it
-- **list_capsules** — show all capsules and their current state
+- **collapse_context** - collapse a range of messages into a short summary ("capsule")
+- **expand_context** - restore a capsule's original messages back into context
+- **query_capsule** - peek at a capsule's original content without expanding it
+- **list_capsules** - show all capsules and their current state
 
 Capsules are reversible and persist across session reloads.
 
