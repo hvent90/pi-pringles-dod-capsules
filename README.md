@@ -4,14 +4,13 @@ Agent-controlled context window management for [pi-coding-agent](https://github.
 
 ## What it does
 
-Gives the agent four tools to manage its own context window:
+Gives the agent three tools to manage its own context window:
 
-- **collapse_context** - collapse a range of messages into a short summary ("capsule")
-- **expand_context** - restore a capsule's original messages back into context
-- **query_capsule** - peek at a capsule's original content without expanding it
+- **collapse_context_to_capsule** - collapse a range of messages into a short summary ("capsule")
+- **expand_capsule_to_context** - restore a capsule's original messages back into context
 - **list_capsules** - show all capsules and their current state
 
-Capsules are reversible and persist across session reloads.
+Capsules are reversible and persist across session reloads. They use a fold-map model that correctly handles nesting (collapsing a range that contains other capsules).
 
 ## Install
 
@@ -21,23 +20,29 @@ pi install git:github.com/hvent90/pi-pringles-dod-capsules
 
 ## How it works
 
-The extension injects `[ctx:N]` index markers into the agent's context so it can reference message positions. When the agent calls `collapse_context({ from: 3, to: 12, summary: "..." })`, those messages are replaced with a one-line summary placeholder. The originals are stashed and can be restored or queried later.
+Each message in the agent's context is tagged with a stable entry ID from pi's session tree (e.g. `[msg:a1b2c3]`). These IDs never change when capsules are collapsed or expanded, so the agent always has reliable references.
+
+When the agent calls `collapse_context_to_capsule({ from: "a1b2c3", to: "d4e5f6", summary: "..." })`, all messages from `from` (inclusive) up to `to` (exclusive) are replaced with a one-line summary placeholder. The originals remain in the session tree and can be restored later.
 
 ## Example
 
 ```
 Agent sees:
-  [ctx:0] User: Read config.ts and debug the auth issue
-  [ctx:1] Assistant: I'll read the file...
-  [ctx:2] Tool result: <500 lines of config.ts>
-  [ctx:3] Assistant: The issue is on line 42...
+  [msg:abc1] User: Read config.ts and debug the auth issue
+  [msg:abc2] Assistant: I'll read the file...
+  [msg:abc3] Tool result: <500 lines of config.ts>
+  [msg:abc4] Assistant: The issue is on line 42...
   ...
 
-Agent calls: collapse_context({ from: 0, to: 2, summary: "Read config.ts, found auth issue on line 42" })
+Agent calls: collapse_context_to_capsule({
+  from: "abc1",
+  to: "abc4",
+  summary: "Read config.ts, found auth issue on line 42"
+})
 
 Next turn:
-  [ctx:0] [CAPSULE capsule-1] Read config.ts, found auth issue on line 42
-  [ctx:1] Assistant: The issue is on line 42...
+  [CAPSULE capsule-1] Read config.ts, found auth issue on line 42
+  [msg:abc4] Assistant: The issue is on line 42...
   ...
 ```
 
