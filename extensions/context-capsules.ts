@@ -273,7 +273,7 @@ export default function (pi: ExtensionAPI) {
 
 			const messageCount = to - from + 1;
 			return {
-				content: [{ type: "text", text: `Collapsed [ctx:${from}] through [ctx:${to}] into ${id} (${messageCount} messages)` }],
+				content: [{ type: "text", text: `Collapsed [ctx:${from}] through [ctx:${to}] into ${id} (${messageCount} messages)\nSummary: ${summary}` }],
 				details: { capsuleId: id, from, to, messageCount },
 			};
 		},
