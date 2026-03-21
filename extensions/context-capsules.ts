@@ -3,62 +3,62 @@
  *
  * Part of the Pringles x DoD collaboration.
  *
- * Lets the agent collapse ranges of context messages into named "capsules" (summaries),
- * then expand or query them later. Tools: collapse_context, expand_context, query_capsule, list_capsules.
+ * Uses a fold-map model: capsules are non-overlapping intervals over session tree
+ * entry IDs. View computation is a single pass that checks all folds per message,
+ * naturally handling nesting (outermost fold wins).
+ *
+ * Tools: collapse_context, expand_context, list_capsules.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
 import { Type } from "@sinclair/typebox";
 
-interface Capsule {
+interface Fold {
 	id: string;
+	startEntryId: string;
+	endEntryId: string;
 	summary: string;
-	entryTimestamps: number[];
-	originalMessages: AgentMessage[];
-	collapsed: boolean;
 }
 
-interface CapsuleCollapseData {
+interface FoldData {
 	id: string;
+	startEntryId: string;
+	endEntryId: string;
 	summary: string;
-	entryTimestamps: number[];
-	originalMessages: AgentMessage[];
 }
 
-interface CapsuleExpandData {
+interface UnfoldData {
 	id: string;
 }
 
 export default function (pi: ExtensionAPI) {
-	const capsules = new Map<string, Capsule>();
+	const folds = new Map<string, Fold>();
 	let nextId = 1;
-	let cachedMessages: AgentMessage[] = [];
+	let viewToEntryId: Map<number, string> = new Map();
 
 	const reconstructState = (ctx: ExtensionContext) => {
-		capsules.clear();
+		folds.clear();
 		nextId = 1;
 
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type !== "custom") continue;
 
-			if (entry.customType === "capsule_collapse") {
-				const data = entry.data as CapsuleCollapseData;
-				capsules.set(data.id, {
+			if (entry.customType === "capsule_fold") {
+				const data = entry.data as FoldData;
+				folds.set(data.id, {
 					id: data.id,
+					startEntryId: data.startEntryId,
+					endEntryId: data.endEntryId,
 					summary: data.summary,
-					entryTimestamps: data.entryTimestamps,
-					originalMessages: data.originalMessages,
-					collapsed: true,
 				});
 				const idNum = parseInt(data.id.replace("capsule-", ""), 10);
 				if (idNum >= nextId) nextId = idNum + 1;
 			}
 
-			if (entry.customType === "capsule_expand") {
-				const data = entry.data as CapsuleExpandData;
-				const capsule = capsules.get(data.id);
-				if (capsule) capsule.collapsed = false;
+			if (entry.customType === "capsule_unfold") {
+				const data = entry.data as UnfoldData;
+				folds.delete(data.id);
 			}
 		}
 	};
@@ -68,172 +68,220 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_fork", async (_event, ctx) => reconstructState(ctx));
 	pi.on("session_tree", async (_event, ctx) => reconstructState(ctx));
 
-	pi.on("context", async (event) => {
-		let messages = event.messages;
+	pi.on("context", async (event, ctx) => {
+		const messages = event.messages;
 
-		// Pass 1: Replace collapsed capsule spans with placeholders.
-		// Safe to mutate `messages` iteratively because findIndex re-scans by timestamp value,
-		// not by stored index — prior replacements don't affect subsequent capsule lookups.
-		for (const capsule of capsules.values()) {
-			if (!capsule.collapsed) continue;
-
-			const startIdx = messages.findIndex(
-				(m) => "timestamp" in m && m.timestamp === capsule.entryTimestamps[0]
-			);
-
-			if (startIdx === -1) {
-				// Originals compacted away — inject standalone placeholder
-				// Find the compaction summary or insert at start
-				let insertIdx = 0;
-				for (let i = 0; i < messages.length; i++) {
-					if ((messages[i] as any).role === "compactionSummary") {
-						insertIdx = i + 1;
-						break;
-					}
-				}
-				const placeholder: AgentMessage = {
-					role: "user",
-					content: `[CAPSULE ${capsule.id}] ${capsule.summary}\nUse expand_context("${capsule.id}") or query_capsule("${capsule.id}") to access original content.`,
-					timestamp: -1,
-				} as AgentMessage;
-				messages = [
-					...messages.slice(0, insertIdx),
-					placeholder,
-					...messages.slice(insertIdx),
-				];
-				continue;
+		// Build timestamp → entryId correlation from the session tree.
+		// AgentMessage objects only carry timestamps, not entry IDs, so we
+		// correlate by matching timestamps between getBranch() entries and messages.
+		const timestampToEntryId = new Map<number, string>();
+		for (const entry of ctx.sessionManager.getBranch()) {
+			if (entry.type === "message" && "timestamp" in entry.message) {
+				timestampToEntryId.set((entry.message as any).timestamp, entry.id);
 			}
-
-			// Verify contiguous match
-			let contiguous = true;
-			for (let i = 0; i < capsule.entryTimestamps.length; i++) {
-				const msg = messages[startIdx + i];
-				if (!msg || !("timestamp" in msg) || (msg as any).timestamp !== capsule.entryTimestamps[i]) {
-					contiguous = false;
-					break;
-				}
-			}
-
-			if (!contiguous) {
-				// Non-contiguous — treat as orphaned, inject standalone
-				let insertIdx = 0;
-				for (let i = 0; i < messages.length; i++) {
-					if ((messages[i] as any).role === "compactionSummary") {
-						insertIdx = i + 1;
-						break;
-					}
-				}
-				const placeholder: AgentMessage = {
-					role: "user",
-					content: `[CAPSULE ${capsule.id}] ${capsule.summary}\nUse expand_context("${capsule.id}") or query_capsule("${capsule.id}") to access original content.`,
-					timestamp: -1,
-				} as AgentMessage;
-				messages = [
-					...messages.slice(0, insertIdx),
-					placeholder,
-					...messages.slice(insertIdx),
-				];
-				continue;
-			}
-
-			// Replace the contiguous span with a placeholder
-			const placeholder: AgentMessage = {
-				role: "user",
-				content: `[CAPSULE ${capsule.id}] ${capsule.summary}\nUse expand_context("${capsule.id}") or query_capsule("${capsule.id}") to access original content.`,
-				timestamp: -1,
-			} as AgentMessage;
-			messages = [
-				...messages.slice(0, startIdx),
-				placeholder,
-				...messages.slice(startIdx + capsule.entryTimestamps.length),
-			];
 		}
 
-		// Step 2: Cache real messages (before marker injection) for tool index resolution
-		cachedMessages = [...messages];
+		// Assign entry IDs to each message
+		const messageEntryIds: (string | null)[] = messages.map((m) => {
+			if ("timestamp" in m && (m as any).timestamp != null) {
+				return timestampToEntryId.get((m as any).timestamp) ?? null;
+			}
+			return null;
+		});
 
-		// Step 3: Inject [ctx:N] index markers as synthetic user messages
-		const withMarkers: AgentMessage[] = [];
+		// Resolve each fold to message index range
+		interface ResolvedFold {
+			fold: Fold;
+			startIdx: number;
+			endIdx: number;
+		}
+
+		const resolvedFolds: ResolvedFold[] = [];
+		for (const fold of folds.values()) {
+			let startIdx = -1;
+			let endIdx = -1;
+			for (let i = 0; i < messageEntryIds.length; i++) {
+				if (messageEntryIds[i] === fold.startEntryId) startIdx = i;
+				if (messageEntryIds[i] === fold.endEntryId) endIdx = i;
+			}
+			resolvedFolds.push({ fold, startIdx, endIdx });
+		}
+
+		// Identify compacted folds (entries no longer in messages)
+		const compactedFolds = resolvedFolds.filter((rf) => rf.startIdx === -1);
+
+		// Find insertion point for compacted fold placeholders.
+		// If a compaction summary exists, insert after it. Otherwise insert at the
+		// start of the message list (compactionEnd stays 0).
+		let compactionEnd = 0;
 		for (let i = 0; i < messages.length; i++) {
-			withMarkers.push({
-				role: "user",
-				content: `[ctx:${i}]`,
-				timestamp: -1,
-			} as AgentMessage);
-			withMarkers.push(messages[i]);
+			if ((messages[i] as any).role === "compactionSummary") {
+				compactionEnd = i + 1;
+				break;
+			}
 		}
 
-		return { messages: withMarkers };
+		// Single pass: build filtered message array with fold placeholders
+		const filtered: AgentMessage[] = [];
+		const newViewToEntryId = new Map<number, string>();
+		const emittedFolds = new Set<string>();
+
+		for (let i = 0; i < messages.length; i++) {
+			// At the insertion point, inject placeholders for compacted folds
+			if (i === compactionEnd && compactedFolds.length > 0) {
+				for (const { fold } of compactedFolds) {
+					const viewIdx = filtered.length;
+					filtered.push({
+						role: "user",
+						content: `[ctx:${viewIdx}] [CAPSULE ${fold.id}] ${fold.summary}\nUse expand_capsule_to_context("${fold.id}") to restore original content.`,
+						timestamp: -1,
+					} as AgentMessage);
+					emittedFolds.add(fold.id);
+				}
+			}
+
+			// Check if this message is inside any resolved fold.
+			// If multiple folds contain this index, pick the outermost (widest range).
+			let outermostFold: ResolvedFold | null = null;
+			for (const rf of resolvedFolds) {
+				if (rf.startIdx === -1 || rf.endIdx === -1) continue;
+				if (i >= rf.startIdx && i <= rf.endIdx) {
+					if (!outermostFold || (rf.endIdx - rf.startIdx) > (outermostFold.endIdx - outermostFold.startIdx)) {
+						outermostFold = rf;
+					}
+				}
+			}
+
+			if (outermostFold) {
+				// Emit placeholder for the outermost fold (once)
+				if (!emittedFolds.has(outermostFold.fold.id)) {
+					emittedFolds.add(outermostFold.fold.id);
+					const viewIdx = filtered.length;
+					filtered.push({
+						role: "user",
+						content: `[ctx:${viewIdx}] [CAPSULE ${outermostFold.fold.id}] ${outermostFold.fold.summary}\nUse expand_capsule_to_context("${outermostFold.fold.id}") to restore original content.`,
+						timestamp: -1,
+					} as AgentMessage);
+				}
+				continue; // skip this message
+			}
+
+			// Not inside any fold — emit with [ctx:N] prepended to content
+			const viewIdx = filtered.length;
+			const entryId = messageEntryIds[i];
+			if (entryId) {
+				newViewToEntryId.set(viewIdx, entryId);
+			}
+
+			const msg = { ...messages[i] };
+			if (typeof msg.content === "string") {
+				msg.content = `[ctx:${viewIdx}] ${msg.content}`;
+			} else if (Array.isArray(msg.content)) {
+				msg.content = [{ type: "text", text: `[ctx:${viewIdx}] ` }, ...msg.content];
+			}
+			filtered.push(msg as AgentMessage);
+		}
+
+		viewToEntryId = newViewToEntryId;
+		return { messages: filtered };
 	});
 
 	pi.registerTool({
-		name: "collapse_context",
-		label: "Collapse Context",
+		name: "collapse_context_to_capsule",
+		label: "Collapse Context to Capsule",
 		description:
 			"Collapse a contiguous range of context messages into a named capsule. " +
 			"Messages are identified by their [ctx:N] index markers visible in your context. " +
 			"You must provide a summary of the collapsed content. " +
-			"The original messages can be restored with expand_context or read with query_capsule.",
+			"The original messages can be restored with expand_capsule_to_context.",
 		parameters: Type.Object({
 			from: Type.Number({ description: "Start index (inclusive), as shown by [ctx:N] markers" }),
 			to: Type.Number({ description: "End index (inclusive), as shown by [ctx:N] markers" }),
 			summary: Type.String({ description: "Your summary of the content being collapsed" }),
 		}),
 
-		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const { from, to, summary } = params as { from: number; to: number; summary: string };
 
-			// Validate range
 			if (from > to) {
 				return {
 					content: [{ type: "text", text: `Error: 'from' (${from}) must be <= 'to' (${to})` }],
-					details: { capsuleId: "", from, to, messageCount: 0 },
+					details: { capsuleId: "", from, to },
 				};
 			}
-			if (from < 0 || to >= cachedMessages.length) {
+
+			// Resolve view indices to entry IDs
+			const startEntryId = viewToEntryId.get(from);
+			const endEntryId = viewToEntryId.get(to);
+
+			if (!startEntryId || !endEntryId) {
+				const maxIdx = Math.max(...Array.from(viewToEntryId.keys()), -1);
 				return {
-					content: [{ type: "text", text: `Error: range [${from}, ${to}] out of bounds (0-${cachedMessages.length - 1})` }],
-					details: { capsuleId: "", from, to, messageCount: 0 },
+					content: [{ type: "text", text: `Error: range [${from}, ${to}] out of bounds (max index: ${maxIdx}). Note: capsule placeholders are not addressable.` }],
+					details: { capsuleId: "", from, to },
 				};
 			}
 
-			// Nested collapses are safe: each collapsed capsule is a single placeholder message,
-			// so a range either fully contains it or doesn't — partial overlap is impossible.
-			const targetMessages = cachedMessages.slice(from, to + 1);
+			// Check for partial overlap using tree-level entry ordering.
+			// We need the ordered list of all entry IDs on this branch to determine
+			// whether the proposed range fully contains, is fully contained by,
+			// or partially overlaps existing folds.
+			const branchEntryIds: string[] = [];
+			for (const entry of ctx.sessionManager.getBranch()) {
+				if (entry.type === "message") {
+					branchEntryIds.push(entry.id);
+				}
+			}
 
-			// Collect timestamps (skip synthetic markers with timestamp -1)
-			const entryTimestamps = targetMessages
-				.filter((m) => "timestamp" in m && (m as any).timestamp !== -1)
-				.map((m) => (m as any).timestamp as number);
+			const proposedStartPos = branchEntryIds.indexOf(startEntryId);
+			const proposedEndPos = branchEntryIds.indexOf(endEntryId);
 
-			// Create capsule
+			for (const existing of folds.values()) {
+				const existingStartPos = branchEntryIds.indexOf(existing.startEntryId);
+				const existingEndPos = branchEntryIds.indexOf(existing.endEntryId);
+
+				// Skip folds whose entries are no longer in the branch (compacted)
+				if (existingStartPos === -1 || existingEndPos === -1) continue;
+
+				// Check overlap: two intervals [a,b] and [c,d] overlap if a <= d && c <= b
+				const overlaps = proposedStartPos <= existingEndPos && existingStartPos <= proposedEndPos;
+				if (!overlaps) continue;
+
+				// Check full containment (either direction — both are allowed)
+				const proposedContainsExisting = proposedStartPos <= existingStartPos && proposedEndPos >= existingEndPos;
+				const existingContainsProposed = existingStartPos <= proposedStartPos && existingEndPos >= proposedEndPos;
+
+				if (!proposedContainsExisting && !existingContainsProposed) {
+					// Partial overlap
+					return {
+						content: [{ type: "text", text: `Error: range partially overlaps with ${existing.id}. Expand it first with expand_capsule_to_context("${existing.id}"), then collapse the desired range.` }],
+						details: { capsuleId: "", from, to },
+					};
+				}
+			}
+
 			const id = `capsule-${nextId++}`;
-			const capsule: Capsule = {
-				id,
-				summary,
-				entryTimestamps,
-				originalMessages: targetMessages,
-				collapsed: true,
-			};
+			const fold: Fold = { id, startEntryId, endEntryId, summary };
+			folds.set(id, fold);
 
-			capsules.set(id, capsule);
-			pi.appendEntry("capsule_collapse", {
+			pi.appendEntry("capsule_fold", {
 				id,
+				startEntryId,
+				endEntryId,
 				summary,
-				entryTimestamps,
-				originalMessages: targetMessages,
-			} as CapsuleCollapseData);
+			} as FoldData);
 
+			const messageCount = to - from + 1;
 			return {
-				content: [{ type: "text", text: `Collapsed [ctx:${from}] through [ctx:${to}] into ${id} (${targetMessages.length} messages)` }],
-				details: { capsuleId: id, from, to, messageCount: targetMessages.length },
+				content: [{ type: "text", text: `Collapsed [ctx:${from}] through [ctx:${to}] into ${id} (${messageCount} messages)` }],
+				details: { capsuleId: id, from, to, messageCount },
 			};
 		},
 	});
 
 	pi.registerTool({
-		name: "expand_context",
-		label: "Expand Context",
+		name: "expand_capsule_to_context",
+		label: "Expand Capsule to Context",
 		description:
 			"Restore a previously collapsed capsule's original messages back into the context. " +
 			"Use list_capsules to see available capsules and their IDs.",
@@ -241,108 +289,23 @@ export default function (pi: ExtensionAPI) {
 			capsule_id: Type.String({ description: "ID of the capsule to expand (e.g. 'capsule-1')" }),
 		}),
 
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const { capsule_id } = params as { capsule_id: string };
-
-			const capsule = capsules.get(capsule_id);
-			if (!capsule) {
-				return {
-					content: [{ type: "text", text: `Error: capsule '${capsule_id}' not found. Use list_capsules to see available capsules.` }],
-					details: { capsuleId: capsule_id, messageCount: 0 },
-				};
-			}
-			if (!capsule.collapsed) {
-				return {
-					content: [{ type: "text", text: `Capsule '${capsule_id}' is already expanded.` }],
-					details: { capsuleId: capsule_id, messageCount: capsule.originalMessages.length },
-				};
-			}
-
-			// Check if originals were compacted away by scanning session entries (not cachedMessages,
-			// which already has capsule replacements applied and wouldn't contain the original timestamps)
-			let hasOriginals = false;
-			if (capsule.entryTimestamps.length > 0) {
-				const firstTs = capsule.entryTimestamps[0];
-				for (const entry of ctx.sessionManager.getBranch()) {
-					if (entry.type === "message" && "timestamp" in entry.message &&
-							(entry.message as any).timestamp === firstTs) {
-						hasOriginals = true;
-						break;
-					}
-				}
-			}
-
-			capsule.collapsed = false;
-			pi.appendEntry("capsule_expand", { id: capsule_id } as CapsuleExpandData);
-
-			let warning = "";
-			if (!hasOriginals) {
-				warning = "\n\nNote: The original messages were removed by compaction. " +
-					"Expanding restores them alongside the compaction summary, which may duplicate some information. " +
-					"Consider using query_capsule instead for selective retrieval.";
-			}
-
-			return {
-				content: [{ type: "text", text: `Expanded ${capsule_id} — original content (${capsule.originalMessages.length} messages) restored to context.${warning}` }],
-				details: { capsuleId: capsule_id, messageCount: capsule.originalMessages.length },
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "query_capsule",
-		label: "Query Capsule",
-		description:
-			"Read the original content of a collapsed capsule without expanding it back into context. " +
-			"This is useful for checking specific details without restoring the full content.",
-		parameters: Type.Object({
-			capsule_id: Type.String({ description: "ID of the capsule to query (e.g. 'capsule-1')" }),
-		}),
-
 		async execute(_toolCallId, params) {
 			const { capsule_id } = params as { capsule_id: string };
 
-			const capsule = capsules.get(capsule_id);
-			if (!capsule) {
+			const fold = folds.get(capsule_id);
+			if (!fold) {
 				return {
 					content: [{ type: "text", text: `Error: capsule '${capsule_id}' not found. Use list_capsules to see available capsules.` }],
-					details: { capsuleId: capsule_id, messageCount: 0 },
+					details: { capsuleId: capsule_id },
 				};
 			}
 
-			// Format original messages as readable text
-			const lines: string[] = [`=== Capsule ${capsule.id} (${capsule.collapsed ? "collapsed" : "expanded"}) ===`];
-			lines.push(`Summary: ${capsule.summary}`);
-			lines.push(`Messages: ${capsule.originalMessages.length}`);
-			lines.push("---");
-
-			for (const msg of capsule.originalMessages) {
-				if ("role" in msg) {
-					const role = (msg as any).role as string;
-					let content = "";
-
-					if (typeof (msg as any).content === "string") {
-						content = (msg as any).content;
-					} else if (Array.isArray((msg as any).content)) {
-						content = ((msg as any).content as any[])
-							.filter((c: any) => c.type === "text")
-							.map((c: any) => c.text)
-							.join("\n");
-					}
-
-					if (role === "toolResult") {
-						lines.push(`[${role}: ${(msg as any).toolName}]`);
-					} else {
-						lines.push(`[${role}]`);
-					}
-					if (content) lines.push(content);
-					lines.push("");
-				}
-			}
+			folds.delete(capsule_id);
+			pi.appendEntry("capsule_unfold", { id: capsule_id } as UnfoldData);
 
 			return {
-				content: [{ type: "text", text: lines.join("\n") }],
-				details: { capsuleId: capsule_id, messageCount: capsule.originalMessages.length },
+				content: [{ type: "text", text: `Expanded ${capsule_id} — original content restored to context.` }],
+				details: { capsuleId: capsule_id },
 			};
 		},
 	});
@@ -350,11 +313,11 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "list_capsules",
 		label: "List Capsules",
-		description: "Show all capsules and their current state (collapsed/expanded, summary, message count).",
+		description: "Show all capsules and their current state (summary, entry range).",
 		parameters: Type.Object({}),
 
-		async execute() {
-			if (capsules.size === 0) {
+		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+			if (folds.size === 0) {
 				return {
 					content: [{ type: "text", text: "No capsules exist." }],
 					details: { count: 0 },
@@ -362,16 +325,23 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const lines: string[] = [];
-			for (const capsule of capsules.values()) {
-				const status = capsule.collapsed ? "collapsed" : "expanded";
-				lines.push(
-					`${capsule.id} [${status}] (${capsule.originalMessages.length} messages): ${capsule.summary}`
-				);
+			for (const fold of folds.values()) {
+				// Check if originals still exist in the tree
+				let hasOriginals = false;
+				for (const entry of ctx.sessionManager.getBranch()) {
+					if (entry.id === fold.startEntryId) {
+						hasOriginals = true;
+						break;
+					}
+				}
+
+				const status = hasOriginals ? "originals available" : "compacted";
+				lines.push(`${fold.id} [${status}]: ${fold.summary}`);
 			}
 
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],
-				details: { count: capsules.size },
+				details: { count: folds.size },
 			};
 		},
 	});
