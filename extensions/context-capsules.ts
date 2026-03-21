@@ -7,7 +7,10 @@
  * entry IDs. View computation is a single pass that checks all folds per message,
  * naturally handling nesting (outermost fold wins).
  *
- * Tools: collapse_context, expand_context, list_capsules.
+ * Messages are tagged with stable entry IDs (e.g. [msg:a1b2c3]) that never change
+ * when capsules are collapsed or expanded. Tools accept these IDs directly.
+ *
+ * Tools: collapse_context_to_capsule, expand_capsule_to_context, list_capsules.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
@@ -35,7 +38,6 @@ interface UnfoldData {
 export default function (pi: ExtensionAPI) {
 	const folds = new Map<string, Fold>();
 	let nextId = 1;
-	let viewToEntryId: Map<number, string> = new Map();
 
 	const reconstructState = (ctx: ExtensionContext) => {
 		folds.clear();
@@ -123,17 +125,15 @@ export default function (pi: ExtensionAPI) {
 
 		// Single pass: build filtered message array with fold placeholders
 		const filtered: AgentMessage[] = [];
-		const newViewToEntryId = new Map<number, string>();
 		const emittedFolds = new Set<string>();
 
 		for (let i = 0; i < messages.length; i++) {
 			// At the insertion point, inject placeholders for compacted folds
 			if (i === compactionEnd && compactedFolds.length > 0) {
 				for (const { fold } of compactedFolds) {
-					const viewIdx = filtered.length;
 					filtered.push({
 						role: "user",
-						content: `[ctx:${viewIdx}] [CAPSULE ${fold.id}] ${fold.summary}\nUse expand_capsule_to_context("${fold.id}") to restore original content.`,
+						content: `[CAPSULE ${fold.id}] ${fold.summary}\nUse expand_capsule_to_context("${fold.id}") to restore original content.`,
 						timestamp: -1,
 					} as AgentMessage);
 					emittedFolds.add(fold.id);
@@ -156,33 +156,30 @@ export default function (pi: ExtensionAPI) {
 				// Emit placeholder for the outermost fold (once)
 				if (!emittedFolds.has(outermostFold.fold.id)) {
 					emittedFolds.add(outermostFold.fold.id);
-					const viewIdx = filtered.length;
 					filtered.push({
 						role: "user",
-						content: `[ctx:${viewIdx}] [CAPSULE ${outermostFold.fold.id}] ${outermostFold.fold.summary}\nUse expand_capsule_to_context("${outermostFold.fold.id}") to restore original content.`,
+						content: `[CAPSULE ${outermostFold.fold.id}] ${outermostFold.fold.summary}\nUse expand_capsule_to_context("${outermostFold.fold.id}") to restore original content.`,
 						timestamp: -1,
 					} as AgentMessage);
 				}
 				continue; // skip this message
 			}
 
-			// Not inside any fold — emit with [ctx:N] prepended to content
-			const viewIdx = filtered.length;
+			// Not inside any fold — emit with [msg:ID] prepended to content
 			const entryId = messageEntryIds[i];
-			if (entryId) {
-				newViewToEntryId.set(viewIdx, entryId);
-			}
+			const tag = entryId ? `[msg:${entryId}] ` : "";
 
 			const msg = { ...messages[i] };
 			if (typeof msg.content === "string") {
-				msg.content = `[ctx:${viewIdx}] ${msg.content}`;
+				msg.content = `${tag}${msg.content}`;
 			} else if (Array.isArray(msg.content)) {
-				msg.content = [{ type: "text", text: `[ctx:${viewIdx}] ` }, ...msg.content];
+				if (tag) {
+					msg.content = [{ type: "text", text: tag }, ...msg.content];
+				}
 			}
 			filtered.push(msg as AgentMessage);
 		}
 
-		viewToEntryId = newViewToEntryId;
 		return { messages: filtered };
 	});
 
@@ -190,42 +187,22 @@ export default function (pi: ExtensionAPI) {
 		name: "collapse_context_to_capsule",
 		label: "Collapse Context to Capsule",
 		description:
-			"Collapse a contiguous range of context messages into a named capsule. " +
-			"Messages are identified by their [ctx:N] index markers visible in your context. " +
+			"Collapse a range of context messages into a named capsule. " +
+			"Messages are identified by their [msg:ID] tags visible in your context. " +
+			"The 'from' ID is INCLUSIVE (first message collapsed) and 'to' ID is EXCLUSIVE (first message NOT collapsed). " +
 			"You must provide a summary of the collapsed content. " +
-			"The original messages can be restored with expand_capsule_to_context.",
+			"The original messages can be restored with expand_capsule_to_context. " +
+			"These IDs are stable — they never change when capsules are collapsed or expanded.",
 		parameters: Type.Object({
-			from: Type.Number({ description: "Start index (inclusive), as shown by [ctx:N] markers" }),
-			to: Type.Number({ description: "End index (inclusive), as shown by [ctx:N] markers" }),
+			from: Type.String({ description: "Entry ID of the first message to collapse (inclusive), from [msg:ID] tag" }),
+			to: Type.String({ description: "Entry ID of the first message to KEEP (exclusive), from [msg:ID] tag. All messages before this one (back to 'from') will be collapsed." }),
 			summary: Type.String({ description: "Your summary of the content being collapsed" }),
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const { from, to, summary } = params as { from: number; to: number; summary: string };
+			const { from, to, summary } = params as { from: string; to: string; summary: string };
 
-			if (from > to) {
-				return {
-					content: [{ type: "text", text: `Error: 'from' (${from}) must be <= 'to' (${to})` }],
-					details: { capsuleId: "", from, to },
-				};
-			}
-
-			// Resolve view indices to entry IDs
-			const startEntryId = viewToEntryId.get(from);
-			const endEntryId = viewToEntryId.get(to);
-
-			if (!startEntryId || !endEntryId) {
-				const maxIdx = Math.max(...Array.from(viewToEntryId.keys()), -1);
-				return {
-					content: [{ type: "text", text: `Error: range [${from}, ${to}] out of bounds (max index: ${maxIdx}). Note: capsule placeholders are not addressable.` }],
-					details: { capsuleId: "", from, to },
-				};
-			}
-
-			// Check for partial overlap using tree-level entry ordering.
-			// We need the ordered list of all entry IDs on this branch to determine
-			// whether the proposed range fully contains, is fully contained by,
-			// or partially overlaps existing folds.
+			// Build ordered list of message entry IDs from the branch
 			const branchEntryIds: string[] = [];
 			for (const entry of ctx.sessionManager.getBranch()) {
 				if (entry.type === "message") {
@@ -233,26 +210,49 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 
-			const proposedStartPos = branchEntryIds.indexOf(startEntryId);
-			const proposedEndPos = branchEntryIds.indexOf(endEntryId);
+			const fromPos = branchEntryIds.indexOf(from);
+			const toPos = branchEntryIds.indexOf(to);
+
+			if (fromPos === -1) {
+				return {
+					content: [{ type: "text", text: `Error: entry ID '${from}' not found. Use the [msg:ID] tags visible in your context.` }],
+					details: { capsuleId: "", from, to },
+				};
+			}
+			if (toPos === -1) {
+				return {
+					content: [{ type: "text", text: `Error: entry ID '${to}' not found. Use the [msg:ID] tags visible in your context.` }],
+					details: { capsuleId: "", from, to },
+				};
+			}
+
+			if (fromPos >= toPos) {
+				return {
+					content: [{ type: "text", text: `Error: 'from' must come before 'to' in the message sequence.` }],
+					details: { capsuleId: "", from, to },
+				};
+			}
+
+			// Exclusive 'to': the last entry to collapse is the one before 'to'
+			const endEntryId = branchEntryIds[toPos - 1];
+
+			// Check for partial overlap with existing folds
+			const proposedStartPos = fromPos;
+			const proposedEndPos = toPos - 1;
 
 			for (const existing of folds.values()) {
 				const existingStartPos = branchEntryIds.indexOf(existing.startEntryId);
 				const existingEndPos = branchEntryIds.indexOf(existing.endEntryId);
 
-				// Skip folds whose entries are no longer in the branch (compacted)
 				if (existingStartPos === -1 || existingEndPos === -1) continue;
 
-				// Check overlap: two intervals [a,b] and [c,d] overlap if a <= d && c <= b
 				const overlaps = proposedStartPos <= existingEndPos && existingStartPos <= proposedEndPos;
 				if (!overlaps) continue;
 
-				// Check full containment (either direction — both are allowed)
 				const proposedContainsExisting = proposedStartPos <= existingStartPos && proposedEndPos >= existingEndPos;
 				const existingContainsProposed = existingStartPos <= proposedStartPos && existingEndPos >= proposedEndPos;
 
 				if (!proposedContainsExisting && !existingContainsProposed) {
-					// Partial overlap
 					return {
 						content: [{ type: "text", text: `Error: range partially overlaps with ${existing.id}. Expand it first with expand_capsule_to_context("${existing.id}"), then collapse the desired range.` }],
 						details: { capsuleId: "", from, to },
@@ -261,20 +261,20 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const id = `capsule-${nextId++}`;
-			const fold: Fold = { id, startEntryId, endEntryId, summary };
+			const fold: Fold = { id, startEntryId: from, endEntryId, summary };
 			folds.set(id, fold);
 
 			pi.appendEntry("capsule_fold", {
 				id,
-				startEntryId,
+				startEntryId: from,
 				endEntryId,
 				summary,
 			} as FoldData);
 
-			const messageCount = to - from + 1;
+			const messageCount = proposedEndPos - proposedStartPos + 1;
 			return {
-				content: [{ type: "text", text: `Collapsed [ctx:${from}] through [ctx:${to}] into ${id} (${messageCount} messages)\nSummary: ${summary}` }],
-				details: { capsuleId: id, from, to, messageCount },
+				content: [{ type: "text", text: `Created ${id}: collapsed ${messageCount} messages (from ${from} up to but not including ${to})\nSummary: ${summary}` }],
+				details: { capsuleId: id, from, to: endEntryId, messageCount },
 			};
 		},
 	});
@@ -326,7 +326,6 @@ export default function (pi: ExtensionAPI) {
 
 			const lines: string[] = [];
 			for (const fold of folds.values()) {
-				// Check if originals still exist in the tree
 				let hasOriginals = false;
 				for (const entry of ctx.sessionManager.getBranch()) {
 					if (entry.id === fold.startEntryId) {
@@ -336,7 +335,7 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				const status = hasOriginals ? "originals available" : "compacted";
-				lines.push(`${fold.id} [${status}]: ${fold.summary}`);
+				lines.push(`${fold.id} [${status}] (${fold.startEntryId}..${fold.endEntryId}): ${fold.summary}`);
 			}
 
 			return {
